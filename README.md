@@ -206,4 +206,4 @@ style docstrings on public functions and classes where helpful.
 
 ## License
 
-MIT — see `LICENSE` for details.
+MIT — see [LICENSE](https://github.com/Mobinshahidi/kitty-search/blob/main/LICENSE) for details.
