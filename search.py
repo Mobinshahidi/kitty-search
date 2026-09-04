@@ -297,6 +297,7 @@ class SearchScreen:
         self.lines = lines
         self.cols = cols
         self.rows = rows
+        self.horizontal_pos = 0
         # Viewport: which scrollback line is at the top of the display area.
         self.viewport_top = max(0, len(lines) - (rows - SEARCH_BAR_HEIGHT))
 
@@ -344,7 +345,8 @@ class SearchScreen:
             elif buf_line in match_set and state.pattern:
                 self._render_highlighted(text, buf_line, state, current=False)
             else:
-                display = text[: self.cols].ljust(self.cols)
+                inview_end = self.cols + self.horizontal_pos
+                display = text[self.horizontal_pos : inview_end].ljust(self.cols)
                 _write(display)
 
         _write(_RESET)
@@ -360,15 +362,17 @@ class SearchScreen:
             )
 
         colour = _FG_CUR if current else _FG_MATCH
-        pos = 0
+        pos = self.horizontal_pos
         output: List[str] = []
         for start, end in spans:
-            if start > pos:
-                output.append(_RESET + text[pos:start])
-            output.append(colour + text[start:end] + _RESET)
-            pos = end
+            inview_start = max(self.horizontal_pos,start)
+            inview_end = max(self.horizontal_pos,end)
+            if inview_start > pos:
+                output.append(_RESET + text[pos:inview_start])
+            output.append(colour + text[inview_start:inview_end] + _RESET)
+            pos = inview_end
         if pos < len(text):
-            output.append(_RESET + text[pos:])
+            output.append(_RESET + text[max(self.horizontal_pos,pos):])
 
         line_text = "".join(output)
         # Naive visible-length estimation (ignores ANSI sequences for padding).
@@ -423,6 +427,10 @@ class SearchScreen:
         display_rows = self.rows - SEARCH_BAR_HEIGHT
         max_top = max(0, len(self.lines) - display_rows)
         self.viewport_top = max(0, min(self.viewport_top + delta, max_top))
+
+    def scroll_horizontal(self, delta: int) -> None:
+        """Scroll the viewport by *delta* lines (positive = to the right)."""
+        self.horizontal_pos = max(0, self.horizontal_pos + delta)
 
 
 # ===== MAIN KITTEN LOGIC =====
@@ -545,6 +553,10 @@ class SearchKitten:
             self.screen.scroll_delta(-3)
         elif k == "down":
             self.screen.scroll_delta(3)
+        elif k == "right":
+            self.screen.scroll_horizontal(1)
+        elif k == "left":
+            self.screen.scroll_horizontal(-1)
         elif len(k) == 1 and k.isprintable():
             self._insert(k)
 
@@ -678,6 +690,8 @@ def _read_key(fd: int) -> str:
         _SEQ = {
             "\x1b[A": "up",
             "\x1b[B": "down",
+            "\x1b[D": "left",
+            "\x1b[C": "right",
             "\x1b[5~": "pgup",
             "\x1b[6~": "pgdn",
             "\x1bOA": "up",
