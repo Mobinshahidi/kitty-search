@@ -1,54 +1,62 @@
 """
-search.py — Incremental search kitten for kitty terminal emulator.
+search.py — incremental scrollback search kitten for kitty.
 
-Kitty pipes the scrollback buffer to the kitten's stdin; the kitten renders
-an interactive search UI, and on exit returns the chosen line number so
-handle_result() can scroll the *real* window.
+Runs as an in-process kitten.  kitty feeds the window's scrollback to stdin
+(declared through ``type_of_input='screen-history'``) and calls
+``handle_result`` with the id of the real window, so accepting a match can
+scroll that window to the matched line.
 
 Install (kitty.conf):
-    map ctrl+shift+f combine : show_scrollback : kitten search.py
-  or the simpler alias:
-    map ctrl+shift+f launch --type=overlay --allow-remote-control kitty +kitten search.py
+    map ctrl+shift+f kitten search.py
+
+Set ``scrollback_lines`` above the default if you want to search deep history.
 """
 
 from __future__ import annotations
 
-import os
+import math
 import re
-import shutil
 import sys
-import termios
-import tty
-from dataclasses import dataclass, field
+import unicodedata
 from enum import Enum, auto
 from typing import List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
-# kitty kitten API — imported only when running inside kitty.
-# The scrollback is delivered via stdin when kitty launches this kitten with:
-#   launch --type=overlay kitty +kitten search.py
+# kitty kitten API — available only when running inside kitty.
+# Outside kitty (unit tests, tooling) the fallbacks keep the module importable.
 # ---------------------------------------------------------------------------
 try:
-    from kittens.tui.handler import Handler
-    from kittens.tui.loop import Loop
-    from kittens.tui.operations import (
-        clear_screen,
-        cursor,
-        set_cursor_visible,
-        styled,
-        move_cursor_to,
-    )
+    from kittens.tui.handler import Handler, result_handler  # type: ignore[import-not-found]
+    from kittens.tui.loop import Loop  # type: ignore[import-not-found]
 
     _HAVE_TUI = True
 except ImportError:
     _HAVE_TUI = False
 
+    class Handler:  # type: ignore[no-redef]
+        pass
+
+    def result_handler(type_of_input: Optional[str] = None, **kwargs: object):  # type: ignore[no-redef]
+        def decorate(fn):
+            fn.type_of_input = type_of_input  # type: ignore[attr-defined]
+            return fn
+
+        return decorate
+
+    class Loop:  # type: ignore[no-redef]
+        return_code = 0
+
+        def loop(self, handler) -> None:
+            raise RuntimeError('kitty kitten API not available')
+
+
 # ===== CONSTANTS =====
 
 MAX_PATTERN_LENGTH: int = 200
 SEARCH_BAR_HEIGHT: int = 1
+VSCROLL_STEP: int = 3
+HSCROLL_STEP: int = 8
 
-# Raw ANSI helpers (used when TUI ops are unavailable and in bar rendering)
 _ESC = "\x1b"
 _CSI = _ESC + "["
 _RESET = _CSI + "m"
@@ -60,8 +68,7 @@ _FG_NOMATCH = _CSI + "38;5;196m"  # red fg
 _FG_BOLD = _CSI + "1m"
 _HIDE_CURSOR = _CSI + "?25l"
 _SHOW_CURSOR = _CSI + "?25h"
-_SAVE_POS = _ESC + "7"
-_REST_POS = _ESC + "8"
+_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 # ===== ENUMS =====
@@ -77,19 +84,86 @@ class CaseSensitivity(Enum):
     SENSITIVE = auto()
 
 
+# ===== TEXT WIDTH =====
+
+# East Asian wide/fullwidth ranges plus the emoji blocks that terminals draw
+# two cells wide.  box drawing, latin, greek etc. stay one cell.
+_WIDE_RANGES: Tuple[Tuple[int, int], ...] = (
+    (0x1100, 0x115F),
+    (0x231A, 0x231B),
+    (0x2329, 0x232A),
+    (0x2600, 0x27BF),
+    (0x2E80, 0x303E),
+    (0x3041, 0x33FF),
+    (0x3400, 0x4DBF),
+    (0x4E00, 0x9FFF),
+    (0xA000, 0xA4CF),
+    (0xAC00, 0xD7A3),
+    (0xF900, 0xFAFF),
+    (0xFE30, 0xFE6F),
+    (0xFF00, 0xFF60),
+    (0xFFE0, 0xFFE6),
+    (0x1F000, 0x1F0FF),
+    (0x1F300, 0x1FAFF),
+    (0x20000, 0x3FFFD),
+)
+
+
+def cell_width(ch: str) -> int:
+    """Number of terminal cells *ch* occupies (0, 1 or 2)."""
+    if not ch:
+        return 0
+    o = ord(ch)
+    if o < 32 or 0x7F <= o < 0xA0:
+        return 0
+    if o == 0x200B:
+        return 0
+    if 0xFE00 <= o <= 0xFE0F:
+        return 0
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    for start, end in _WIDE_RANGES:
+        if start <= o <= end:
+            return 2
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def display_width(text: str) -> int:
+    """Display width of *text* in terminal cells."""
+    return sum(cell_width(ch) for ch in text)
+
+
+def _sgr_strip(text: str) -> str:
+    return _SGR_RE.sub("", text)
+
+
 # ===== STATE =====
 
 
-@dataclass
 class SearchState:
-    """All mutable search state in one place."""
+    """All mutable search state in one place.
 
-    pattern: str = ""
-    mode: SearchMode = SearchMode.LITERAL
-    case: CaseSensitivity = CaseSensitivity.INSENSITIVE
-    original_scroll_line: int = 0
-    current_match_index: int = -1
-    match_lines: List[int] = field(default_factory=list)
+    A plain class rather than a dataclass: kitty's kitten loader execs a
+    custom kitten's source with ``__name__ = 'kitten'`` without registering it
+    in ``sys.modules``, and Python 3.14's dataclass machinery resolves string
+    annotations through ``sys.modules[cls.__module__]`` (AttributeError).
+    """
+
+    def __init__(
+        self,
+        pattern: str = "",
+        mode: SearchMode = SearchMode.LITERAL,
+        case: CaseSensitivity = CaseSensitivity.INSENSITIVE,
+        current_match_index: int = -1,
+        match_lines: Optional[List[int]] = None,
+    ) -> None:
+        self.pattern = pattern
+        self.mode = mode
+        self.case = case
+        self.current_match_index = current_match_index
+        self.match_lines: List[int] = list(match_lines) if match_lines else []
 
     @property
     def total_matches(self) -> int:
@@ -120,13 +194,15 @@ class SearchState:
 
 
 class SearchEngine:
-    """Pure-Python incremental search with result caching."""
+    """Pure-Python incremental search with result and pattern caching."""
 
     def __init__(self, lines: List[str]) -> None:
         self.lines = lines
         self._cache_key: str = ""
         self._cache_flags: int = -1
         self._cache_result: List[int] = []
+        self._re_key: Tuple[str, SearchMode, CaseSensitivity] | None = None
+        self._re_obj: Optional[re.Pattern[str]] = None
 
     def search(
         self,
@@ -143,8 +219,11 @@ class SearchEngine:
         key = pattern + "\x00" + mode.name
         if key == self._cache_key and flags == self._cache_flags:
             return list(self._cache_result)
-        compiled = self._compile(pattern, mode, flags)
+        compiled = self._compiled(pattern, mode, case)
         if compiled is None:
+            self._cache_key = key
+            self._cache_flags = flags
+            self._cache_result = []
             return []
         result = [i for i, ln in enumerate(self.lines) if compiled.search(ln)]
         self._cache_key = key
@@ -173,13 +252,35 @@ class SearchEngine:
     ) -> List[Tuple[int, int]]:
         if line_num < 0 or line_num >= len(self.lines):
             return []
-        flags = re.MULTILINE | (
-            re.IGNORECASE if case is CaseSensitivity.INSENSITIVE else 0
-        )
-        compiled = self._compile(pattern, mode, flags)
+        compiled = self._compiled(pattern, mode, case)
         if compiled is None:
             return []
         return [(m.start(), m.end()) for m in compiled.finditer(self.lines[line_num])]
+
+    def get_spans_for_text(
+        self, text: str, pattern: str, mode: SearchMode, case: CaseSensitivity
+    ) -> List[Tuple[int, int]]:
+        """Match spans for an arbitrary text using the cached compiled pattern."""
+        if not pattern:
+            return []
+        compiled = self._compiled(pattern, mode, case)
+        if compiled is None:
+            return []
+        return [(m.start(), m.end()) for m in compiled.finditer(text)]
+
+    def _compiled(
+        self, pattern: str, mode: SearchMode, case: CaseSensitivity
+    ) -> Optional[re.Pattern[str]]:
+        key = (pattern, mode, case)
+        if key == self._re_key:
+            return self._re_obj
+        flags = re.MULTILINE | (
+            re.IGNORECASE if case is CaseSensitivity.INSENSITIVE else 0
+        )
+        obj = self._compile(pattern, mode, flags)
+        self._re_key = key
+        self._re_obj = obj
+        return obj
 
     @staticmethod
     def _compile(
@@ -194,6 +295,8 @@ class SearchEngine:
 
     def invalidate(self) -> None:
         self._cache_key = ""
+        self._re_key = None
+        self._re_obj = None
 
     def _invalidate_cache(self) -> None:
         """Compatibility alias used by benchmark.py."""
@@ -201,93 +304,118 @@ class SearchEngine:
         self.invalidate()
 
 
-# ===== RAW-TTY UI =====
-# We implement the UI directly with ANSI escapes and raw-mode stdin.
-# This works reliably without depending on kittens.tui (which has a
-# different API across kitty versions).
+# ===== RENDERING =====
 
 
-def _write(*parts: str) -> None:
-    sys.stdout.write("".join(parts))
-    sys.stdout.flush()
+def _move(row: int, col: int) -> str:
+    return f"{_CSI}{row};{col}H"
 
 
-def _move(row: int, col: int) -> None:
-    _write(f"{_CSI}{row};{col}H")
+def render_line(
+    text: str,
+    spans: List[Tuple[int, int]],
+    horizontal_pos: int,
+    cols: int,
+    highlight: Optional[str] = None,
+) -> str:
+    """Render one scrollback line clipped to *cols* cells at *horizontal_pos*.
 
-
-def _get_terminal_size() -> Tuple[int, int]:
-    try:
-        sz = shutil.get_terminal_size()
-        return sz.columns, sz.lines
-    except OSError:
-        return 80, 24
-
-
-def _byte_to_key(ch: str) -> str:
-    """Map a raw byte from stdin to a logical key name.
-
-    This keeps the test suite and keyboard handling compatibility with the
-    earlier implementation that exposed this helper.
+    The result is a string with SGR sequences whose visible width is exactly
+    *cols* cells, so it never wraps and never shifts the rows below it.
     """
+    out: List[str] = []
+    col = 0  # display column of the next character in the full line
+    used = 0  # display columns emitted
+    span_i = 0
+    in_hl = False
+    spans = spans or []
 
-    mapping = {
-        "\x01": "ctrl+a",
-        "\x05": "ctrl+e",
-        "\x09": "tab",
-        "\x0a": "enter",
-        "\x0d": "enter",
-        "\x0e": "ctrl+n",
-        "\x10": "ctrl+p",
-        "\x15": "ctrl+u",
-        "\x17": "ctrl+w",
-        "\x1b": "esc",
-        "\x08": "backspace",
-        "\x7f": "backspace",
-    }
-    return mapping.get(ch, ch)
+    for idx, raw_ch in enumerate(text):
+        if raw_ch == "\t":
+            ch, w = " ", 1
+        else:
+            w = cell_width(raw_ch)
+            ch = raw_ch
+        if w == 0:
+            # combining mark or zero-width character: attach it if visible
+            if used and col > horizontal_pos:
+                out.append(ch)
+            continue
+        if col + w <= horizontal_pos:
+            col += w
+            continue
+        if col < horizontal_pos < col + w:
+            # a wide character straddles the left edge: blank it out
+            ch = " " * w
+        if used + w > cols:
+            break
+
+        is_hl = False
+        if highlight is not None:
+            while span_i < len(spans) and spans[span_i][1] <= idx:
+                span_i += 1
+            if span_i < len(spans) and spans[span_i][0] <= idx < spans[span_i][1]:
+                is_hl = True
+        if is_hl and not in_hl:
+            if highlight is not None:
+                out.append(highlight)
+            in_hl = True
+        elif not is_hl and in_hl:
+            out.append(_RESET)
+            in_hl = False
+        out.append(ch)
+        col += w
+        used += w
+
+    if in_hl:
+        out.append(_RESET)
+    if used < cols:
+        out.append(" " * (cols - used))
+    out.append(_RESET)
+    return "".join(out)
 
 
-class SearchUI:
-    """Compatibility facade for the original SearchUI test surface."""
+def _fit_tail(text: str, width: int) -> str:
+    """Fit *text* into *width* cells, keeping the tail and prefixing an ellipsis."""
+    if width <= 0:
+        return ""
+    if display_width(text) <= width:
+        return text
+    if width == 1:
+        return "…"
+    budget = width - 1
+    tail: List[str] = []
+    used = 0
+    for ch in reversed(text):
+        w = cell_width(ch)
+        if used + w > budget:
+            break
+        tail.append(ch)
+        used += w
+    return "…" + "".join(reversed(tail))
 
-    def __init__(self, screen_cols: int, screen_rows: int) -> None:
-        self.screen_cols = screen_cols
-        self.screen_rows = screen_rows
 
-    def render_search_bar(self, state: SearchState) -> None:
-        """Render just the search bar into stdout for tests or fallback use."""
-
-        cols = max(1, self.screen_cols)
-        prompt = "/> "
-        suffix = f"{state.counter_text} {state.mode_flag} {state.case_flag}"
-        suffix_width = len(suffix)
-        text_width = max(0, cols - len(prompt) - suffix_width)
-
-        pattern = state.pattern
-        if len(pattern) > text_width:
-            if text_width <= 1:
-                pattern = pattern[:text_width]
-            else:
-                pattern = "…" + pattern[-(text_width - 1) :]
-
-        if state.pattern and not state.match_lines:
-            suffix = _FG_NOMATCH + suffix + _FG_BAR
-
-        left = prompt + pattern
-        pad = max(1, cols - len(left) - len(state.counter_text) - 4)
-        if len(left) + pad + suffix_width > cols:
-            pad = max(1, cols - len(left) - suffix_width)
-        if pad < 1:
-            left = left[: max(0, cols - suffix_width - 1)]
-            pad = 1
-
-        _write(_BG_BAR + _FG_BAR + left + " " * pad + suffix + _RESET)
-
-    def clear_search_bar(self) -> None:
-        """Compatibility no-op used by tests when mocking cleanup."""
-
-        return None
+def render_bar(state: SearchState, cols: int) -> str:
+    """Render the bottom search bar, exactly *cols* cells wide."""
+    cols = max(1, cols)
+    prompt = "/ "
+    suffix = f"{state.counter_text} {state.mode_flag} {state.case_flag}"
+    suffix_w = display_width(suffix)
+    prompt_w = display_width(prompt)
+    avail = cols - prompt_w - suffix_w
+    if avail < 1:
+        # extremely narrow terminal: drop the prompt, keep the suffix
+        suffix = _fit_tail(suffix, cols)
+        return _BG_BAR + _FG_BAR + suffix.ljust(cols) + _RESET
+    pat = _fit_tail(state.pattern, avail)
+    left = prompt + pat
+    used = display_width(left)
+    if state.pattern and not state.match_lines:
+        suffix_styled = _FG_NOMATCH + suffix + _BG_BAR + _FG_BAR
+    else:
+        suffix_styled = suffix
+    pad = max(0, cols - used - suffix_w)
+    return _BG_BAR + _FG_BAR + left + " " * pad + suffix_styled + _RESET
 
 
 class SearchScreen:
@@ -295,116 +423,73 @@ class SearchScreen:
 
     def __init__(self, lines: List[str], cols: int, rows: int) -> None:
         self.lines = lines
-        self.cols = cols
-        self.rows = rows
-        # Viewport: which scrollback line is at the top of the display area.
-        self.viewport_top = max(0, len(lines) - (rows - SEARCH_BAR_HEIGHT))
+        self.cols = max(1, cols)
+        self.rows = max(2, rows)
+        self.horizontal_pos = 0
+        self._longest = max((display_width(ln) for ln in lines), default=0)
+        self.viewport_top = max(0, len(lines) - self.display_rows)
 
-    def refresh_size(self) -> None:
-        """Refresh cached terminal dimensions after a resize."""
+    @property
+    def display_rows(self) -> int:
+        return max(1, self.rows - SEARCH_BAR_HEIGHT)
 
-        self.cols, self.rows = _get_terminal_size()
-        display_rows = max(1, self.rows - SEARCH_BAR_HEIGHT)
-        max_top = max(0, len(self.lines) - display_rows)
+    def refresh_size(self, cols: Optional[int] = None, rows: Optional[int] = None) -> None:
+        """Refresh terminal dimensions and clamp the scroll offsets."""
+        if cols is not None:
+            self.cols = max(1, cols)
+        if rows is not None:
+            self.rows = max(2, rows)
+        max_top = max(0, len(self.lines) - self.display_rows)
         self.viewport_top = max(0, min(self.viewport_top, max_top))
+        self.clamp_horizontal()
+
+    def max_horizontal(self) -> int:
+        return max(0, self._longest - self.cols)
+
+    def clamp_horizontal(self) -> None:
+        self.horizontal_pos = max(0, min(self.horizontal_pos, self.max_horizontal()))
 
     # ------------------------------------------------------------------ #
     # Full repaint                                                         #
     # ------------------------------------------------------------------ #
 
-    def repaint(self, state: SearchState) -> None:
-        """Redraw text area + search bar."""
-        self.refresh_size()
-        _write(_CSI + "H" + _CSI + "2J")
-        _write(_HIDE_CURSOR)
-        self._draw_text(state)
-        self._draw_bar(state)
-        _write(_SHOW_CURSOR)
+    def render(self, state: SearchState, span_fn) -> str:
+        """Return the escape sequence for a full frame.
 
-    def _draw_text(self, state: SearchState) -> None:
-        """Draw the visible portion of the scrollback with match highlights."""
-        display_rows = self.rows - SEARCH_BAR_HEIGHT
+        *span_fn* is called as ``span_fn(text)`` and returns match spans as
+        ``[(start, end), ...]`` for the given line of text.
+        """
+        out: List[str] = [_CSI + "H" + _CSI + "2J", _HIDE_CURSOR]
         match_set = set(state.match_lines)
         current_ln = state.current_line
+        pattern = state.pattern
 
-        for screen_row in range(display_rows):
+        for screen_row in range(self.display_rows):
             buf_line = self.viewport_top + screen_row
-            _move(screen_row + 1, 1)
-            _write(_RESET)
-
+            out.append(_move(screen_row + 1, 1))
+            out.append(_RESET)
             if buf_line >= len(self.lines):
-                _write(" " * self.cols)
+                out.append(" " * self.cols)
                 continue
 
             text = self.lines[buf_line]
-
-            if buf_line == current_ln and state.pattern:
-                # Render with per-character highlight for the *current* match.
-                self._render_highlighted(text, buf_line, state, current=True)
-            elif buf_line in match_set and state.pattern:
-                self._render_highlighted(text, buf_line, state, current=False)
+            if pattern:
+                spans = span_fn(text)
+                if buf_line == current_ln:
+                    colour = _FG_CUR
+                elif buf_line in match_set:
+                    colour = _FG_MATCH
+                else:
+                    colour = None
             else:
-                display = text[: self.cols].ljust(self.cols)
-                _write(display)
+                spans = []
+                colour = None
+            out.append(render_line(text, spans, self.horizontal_pos, self.cols, colour))
 
-        _write(_RESET)
-
-    def _render_highlighted(
-        self, text: str, line_num: int, state: SearchState, *, current: bool
-    ) -> None:
-        """Write a line with match spans coloured in."""
-        spans = []
-        if state.pattern:
-            spans = SearchEngine([text]).get_match_spans(
-                0, state.pattern, state.mode, state.case
-            )
-
-        colour = _FG_CUR if current else _FG_MATCH
-        pos = 0
-        output: List[str] = []
-        for start, end in spans:
-            if start > pos:
-                output.append(_RESET + text[pos:start])
-            output.append(colour + text[start:end] + _RESET)
-            pos = end
-        if pos < len(text):
-            output.append(_RESET + text[pos:])
-
-        line_text = "".join(output)
-        # Naive visible-length estimation (ignores ANSI sequences for padding).
-        visible = re.sub(r"\x1b\[[^m]*m", "", line_text)
-        pad = max(0, self.cols - len(visible))
-        _write(line_text + " " * pad)
-
-    def _draw_bar(self, state: SearchState) -> None:
-        """Draw the search bar at the bottom row."""
-        _move(self.rows, 1)
-        _write(_BG_BAR + _FG_BAR)
-
-        prompt = "/ "
-        suffix = f"{state.counter_text} {state.mode_flag} {state.case_flag}"
-        suffix_width = len(suffix)
-        text_width = max(0, self.cols - len(prompt) - suffix_width)
-
-        pat = state.pattern
-        if len(pat) > text_width:
-            if text_width <= 1:
-                pat = pat[:text_width]
-            else:
-                pat = "…" + pat[-(text_width - 1) :]
-
-        if state.pattern and not state.match_lines:
-            suffix = _FG_NOMATCH + suffix + _FG_BAR
-
-        left = prompt + pat
-        pad = max(1, self.cols - len(left) - len(state.counter_text) - 4)
-        if len(left) + pad + suffix_width > self.cols:
-            pad = max(1, self.cols - len(left) - suffix_width)
-        if pad < 1:
-            left = left[: max(0, self.cols - suffix_width - 1)]
-            pad = 1
-
-        _write(left + " " * pad + suffix + _RESET)
+        out.append(_move(self.rows, 1))
+        out.append(render_bar(state, self.cols))
+        out.append(_SHOW_CURSOR)
+        return "".join(out)
 
     # ------------------------------------------------------------------ #
     # Viewport management                                                  #
@@ -412,172 +497,121 @@ class SearchScreen:
 
     def scroll_to(self, target_line: int) -> None:
         """Adjust viewport so *target_line* is visible (centred if possible)."""
-        display_rows = self.rows - SEARCH_BAR_HEIGHT
-        # Try to centre the target.
+        display_rows = self.display_rows
         desired_top = target_line - display_rows // 2
         max_top = max(0, len(self.lines) - display_rows)
         self.viewport_top = max(0, min(desired_top, max_top))
 
     def scroll_delta(self, delta: int) -> None:
         """Scroll the viewport by *delta* lines (positive = down)."""
-        display_rows = self.rows - SEARCH_BAR_HEIGHT
-        max_top = max(0, len(self.lines) - display_rows)
+        max_top = max(0, len(self.lines) - self.display_rows)
         self.viewport_top = max(0, min(self.viewport_top + delta, max_top))
 
+    def scroll_horizontal(self, delta: int) -> None:
+        """Scroll the view horizontally by *delta* columns (positive = right)."""
+        self.horizontal_pos = max(0, min(self.horizontal_pos + delta, self.max_horizontal()))
 
-# ===== MAIN KITTEN LOGIC =====
+
+# ===== CONTROLLER (no I/O, testable outside kitty) =====
 
 
-class SearchKitten:
-    """Drives the search UI, reads keys, manages state."""
+class SearchController:
+    """Owns search state and reacts to logical key names."""
 
     def __init__(
         self,
         lines: Optional[List[str]] = None,
-        *,
-        screen_cols: Optional[int] = None,
-        screen_rows: Optional[int] = None,
+        cols: int = 80,
+        rows: int = 24,
+        state: Optional[SearchState] = None,
     ) -> None:
         self.lines = list(lines or [])
-        self.state = SearchState()
+        self.state = state or SearchState()
         self.engine = SearchEngine(self.lines)
-        if screen_cols is None or screen_rows is None:
-            self.cols, self.rows = _get_terminal_size()
-        else:
-            self.cols, self.rows = screen_cols, screen_rows
-        self.screen = SearchScreen(self.lines, self.cols, self.rows)
-        self.ui = SearchUI(self.cols, self.rows)
-        self.scroller = self.screen
-        self.accessor = self
-        self.running = True
-        self._cursor = len(self.lines)  # scroll remembers: which line was focused
-
-    @property
-    def lines(self) -> List[str]:
-        """Current scrollback lines used by the search."""
-
-        return self._lines
-
-    @lines.setter
-    def lines(self, value: List[str]) -> None:
-        self._lines = value
-        if hasattr(self, "screen"):
-            self.screen.lines = value
-        if hasattr(self, "engine"):
-            self.engine.lines = value
-
-    def restore_scroll(self, target_line: int) -> None:
-        """Compatibility hook used by tests; restore scroll to a line."""
-
-        self.screen.scroll_to(target_line)
-
-    # ------------------------------------------------------------------ #
-    # Event loop                                                           #
-    # ------------------------------------------------------------------ #
-
-    def run(self) -> Optional[int]:
-        """Run the interactive search loop.
-
-        Returns:
-            The scrollback line number of the accepted match, or None if
-            the user cancelled.
-        """
-        # Save terminal state.
-        fd = sys.stdin.fileno()
-        old_attrs = termios.tcgetattr(fd)
-        old_screen = os.environ.get("TERM", "")
-
-        # Alternate screen + hide cursor.
-        _write(_ESC + "[?1049h")  # enter alternate screen
-        _write(_HIDE_CURSOR)
-        _write(_CSI + "2J")  # clear
-
-        tty.setraw(fd)
-        try:
-            self.screen.repaint(self.state)
-            while self.running:
-                ch = _read_key(fd)
-                self._handle(ch)
-                if self.running:
-                    self.screen.repaint(self.state)
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
-            _write(_RESET)
-            _write(_SHOW_CURSOR)
-            _write(_ESC + "[?1049l")  # leave alternate screen
-
-        return self.state.current_line
+        self.screen = SearchScreen(self.lines, cols, rows)
+        self.done = False
+        self.result: Optional[int] = None
 
     # ------------------------------------------------------------------ #
     # Key dispatch                                                         #
     # ------------------------------------------------------------------ #
 
-    def _handle(self, key: str) -> None:
-        k = _byte_to_key(key)
-        if k == "esc":
+    def handle_key(self, name: str) -> None:
+        """Handle a logical key name such as ``tab``, ``ctrl+s`` or ``a``."""
+        if name == "esc":
             self._cancel()
-        elif k in ("enter",):
+        elif name == "enter":
             self._confirm()
-        elif k == "ctrl+n":
-            self._nav_next()  # ctrl+n
-        elif k == "ctrl+p":
-            self._nav_prev()  # ctrl+p
-        elif k in ("tab",):
+        elif name == "tab":
             self._cycle_mode()
-        elif k in ("ctrl+i",):
+        elif name in ("ctrl+i", "ctrl+s"):
             self._toggle_case()
-        elif k in ("backspace", "\x7f", "\x08"):
+        elif name == "ctrl+n":
+            self._nav_next()
+        elif name == "ctrl+p":
+            self._nav_prev()
+        elif name == "backspace":
             self._backspace()
-        elif k in ("ctrl+w", "\x17"):
+        elif name == "ctrl+w":
             self._delete_word()
-        elif k in ("ctrl+u", "\x15"):
+        elif name == "ctrl+u":
             self._clear_pattern()
-        elif k in ("ctrl+a", "\x01"):
-            self._cursor_to_start()
-        elif k in ("ctrl+e", "\x05"):
-            self._cursor_to_end()
-        # Page-up / page-down via arrow-ish sequences
-        elif k == "pgup":
-            self.screen.scroll_delta(-(self.rows - 2))
-        elif k == "pgdn":
-            self.screen.scroll_delta((self.rows - 2))
-        elif k == "up":
-            self.screen.scroll_delta(-3)
-        elif k == "down":
-            self.screen.scroll_delta(3)
-        elif len(k) == 1 and k.isprintable():
-            self._insert(k)
+        elif name == "up":
+            self.screen.scroll_delta(-VSCROLL_STEP)
+        elif name == "down":
+            self.screen.scroll_delta(VSCROLL_STEP)
+        elif name == "page_up":
+            self.screen.scroll_delta(-self.screen.display_rows)
+        elif name == "page_down":
+            self.screen.scroll_delta(self.screen.display_rows)
+        elif name == "left":
+            self.screen.scroll_horizontal(-HSCROLL_STEP)
+        elif name == "right":
+            self.screen.scroll_horizontal(HSCROLL_STEP)
+        elif name == "home":
+            self.screen.horizontal_pos = 0
+        elif name == "end":
+            self.screen.horizontal_pos = self.screen.max_horizontal()
+        elif len(name) == 1 and name.isprintable():
+            self._insert(name)
 
     # ------------------------------------------------------------------ #
     # Editing                                                              #
     # ------------------------------------------------------------------ #
 
+    def insert_text(self, text: str) -> None:
+        """Insert printable characters from a text input event."""
+        for ch in text:
+            if ch in ("\r", "\n", "\t"):
+                continue
+            if not ch.isprintable():
+                continue
+            self._insert(ch)
+
     def _insert(self, ch: str) -> None:
         if len(self.state.pattern) >= MAX_PATTERN_LENGTH:
             return
         self.state.pattern += ch
+        self.screen.horizontal_pos = 0
         self._run_search(reset=True)
 
     def _backspace(self) -> None:
         if self.state.pattern:
             self.state.pattern = self.state.pattern[:-1]
+            self.screen.horizontal_pos = 0
             self._run_search(reset=True)
 
     def _delete_word(self) -> None:
         p = self.state.pattern.rstrip()
         idx = p.rfind(" ")
         self.state.pattern = p[: idx + 1] if idx >= 0 else ""
+        self.screen.horizontal_pos = 0
         self._run_search(reset=True)
 
     def _clear_pattern(self) -> None:
         self.state.pattern = ""
+        self.screen.horizontal_pos = 0
         self._run_search(reset=True)
-
-    def _cursor_to_start(self) -> None:
-        pass  # cursor tracking removed for simplicity (pattern appends to end)
-
-    def _cursor_to_end(self) -> None:
-        pass
 
     def _cycle_mode(self) -> None:
         self.state.mode = (
@@ -586,6 +620,7 @@ class SearchKitten:
             else SearchMode.LITERAL
         )
         self.engine.invalidate()
+        self.screen.horizontal_pos = 0
         self._run_search(reset=False)
 
     def _toggle_case(self) -> None:
@@ -595,6 +630,7 @@ class SearchKitten:
             else CaseSensitivity.INSENSITIVE
         )
         self.engine.invalidate()
+        self.screen.horizontal_pos = 0
         self._run_search(reset=False)
 
     # ------------------------------------------------------------------ #
@@ -618,7 +654,7 @@ class SearchKitten:
     def _scroll_to_current(self) -> None:
         line = self.state.current_line
         if line is not None:
-            self.screen.refresh_size()
+            self.screen.horizontal_pos = 0
             self.screen.scroll_to(line)
 
     # ------------------------------------------------------------------ #
@@ -644,123 +680,218 @@ class SearchKitten:
                 self._scroll_to_current()
 
     def _cancel(self) -> None:
-        self.accessor.restore_scroll(self.state.original_scroll_line)
         self.state.current_match_index = -1
-        self.running = False
-
-    def handle_key(self, key: str) -> None:
-        """Public key handler retained for test compatibility."""
-
-        self._handle(key)
+        self.result = None
+        self.done = True
 
     def _confirm(self) -> None:
-        self.running = False
+        self.result = self.state.current_line
+        self.done = True
+
+    def resize(self, cols: int, rows: int) -> None:
+        self.screen.refresh_size(cols, rows)
 
 
-# ===== KEY READER =====
+# ===== KITTY HANDLER =====
+
+# (shortcut spec understood by KeyEvent.matches, logical key name)
+_KEY_SPECS: Tuple[Tuple[str, str], ...] = (
+    ("ctrl+n", "ctrl+n"),
+    ("ctrl+p", "ctrl+p"),
+    ("ctrl+s", "ctrl+s"),
+    ("ctrl+i", "ctrl+i"),
+    ("ctrl+u", "ctrl+u"),
+    ("ctrl+w", "ctrl+w"),
+    ("esc", "esc"),
+    ("enter", "enter"),
+    ("tab", "tab"),
+    ("backspace", "backspace"),
+    ("up", "up"),
+    ("down", "down"),
+    ("left", "left"),
+    ("right", "right"),
+    ("page_up", "page_up"),
+    ("page_down", "page_down"),
+    ("home", "home"),
+    ("end", "end"),
+)
 
 
-def _read_key(fd: int) -> str:
-    """Read one logical keypress from *fd* (raw mode assumed).
+def key_name_from_event(key_event) -> Optional[str]:
+    """Map a kitty KeyEvent to a logical key name, or None if not a key."""
+    for spec, name in _KEY_SPECS:
+        try:
+            if key_event.matches(spec):
+                return name
+        except Exception:
+            continue
+    return None
 
-    Handles multi-byte escape sequences for arrows and page keys.
-    """
-    ch = os.read(fd, 1).decode("utf-8", errors="replace")
-    if ch == "\x1b":
-        # Try to read the rest of an escape sequence (non-blocking peek).
-        import select
 
-        ready, _, _ = select.select([fd], [], [], 0.05)
-        if not ready:
-            return "esc"
-        rest = os.read(fd, 8).decode("utf-8", errors="replace")
-        seq = ch + rest
-        _SEQ = {
-            "\x1b[A": "up",
-            "\x1b[B": "down",
-            "\x1b[5~": "pgup",
-            "\x1b[6~": "pgdn",
-            "\x1bOA": "up",
-            "\x1bOB": "down",
-        }
-        return _SEQ.get(seq, seq)
-    if ch == "\t":
-        return "tab"
-    if ch in ("\r", "\n"):
-        return "enter"
-    return ch
+class SearchHandler(Handler):
+    """Translates kitty key events into SearchController actions and paints."""
+
+    def __init__(self, lines: List[str]) -> None:
+        self.lines = lines
+        self.controller: Optional[SearchController] = None
+
+    def initialize(self) -> None:
+        size = self.screen_size
+        self.controller = SearchController(self.lines, cols=size.cols, rows=size.rows)
+        self.cmd.set_cursor_visible(False)
+        self.cmd.set_line_wrapping(False)
+        self.draw_screen()
+
+    def draw_screen(self) -> None:
+        assert self.controller is not None
+        self.write(
+            self.controller.screen.render(
+                self.controller.state, self._spans_for_line
+            )
+        )
+
+    def _spans_for_line(self, text: str) -> List[Tuple[int, int]]:
+        assert self.controller is not None
+        st = self.controller.state
+        return self.controller.engine.get_spans_for_text(
+            text, st.pattern, st.mode, st.case
+        )
+
+    def on_text(self, text: str, in_bracketed_paste: bool = False) -> None:
+        if self.controller is None:
+            return
+        self.controller.insert_text(text)
+        self.draw_screen()
+
+    def on_key_event(self, key_event, in_bracketed_paste: bool = False) -> None:
+        if self.controller is None or getattr(key_event, "is_release", False):
+            return
+        name = key_name_from_event(key_event)
+        if name is None:
+            text = getattr(key_event, "text", "")
+            if text:
+                self.controller.insert_text(text)
+                self.draw_screen()
+            return
+        self.controller.handle_key(name)
+        if self.controller.done:
+            self.quit_loop(0)
+            return
+        self.draw_screen()
+
+    def on_key(self, key_event) -> None:
+        # Some kitty versions route keys with no text here; keep behaviour aligned.
+        self.on_key_event(key_event)
+
+    def on_resize(self, screen_size) -> None:
+        self.screen_size = screen_size
+        if self.controller is not None:
+            self.controller.resize(screen_size.cols, screen_size.rows)
+            self.draw_screen()
+
+    def on_interrupt(self) -> None:
+        if self.controller is not None:
+            self.controller.handle_key("esc")
+        self.quit_loop(0)
+
+    @property
+    def result(self) -> Optional[int]:
+        return self.controller.result if self.controller is not None else None
 
 
 # ===== KITTY ENTRY POINTS =====
 
 
-def main(args: List[str]) -> str:
-    """Kitten main — reads scrollback from stdin, runs UI, returns result.
+def main(args: List[str]) -> Optional[int]:
+    """Kitten entry point.
 
-    Kitty pipes the scrollback buffer into stdin before calling this function
-    when the kitten is launched as an overlay with ``--stdin-source=@screen_scrollback``.
+    kitty feeds the scrollback (logical lines, history included) on stdin
+    because ``handle_result`` declares ``type_of_input='screen-history'``.
+    Returns the accepted line index, or None when cancelled or empty.
     """
-    # Read scrollback from stdin (kitty pipes it in).
+    if not _HAVE_TUI:
+        print(
+            "search.py must be run by kitty: map ctrl+shift+f kitten search.py",
+            file=sys.stderr,
+        )
+        return None
+
     raw = sys.stdin.read()
     lines = raw.splitlines()
-
     if not lines:
-        # Nothing to search — print a message and exit immediately.
         print("No scrollback to search.")
-        return ""
+        return None
 
-    # Reopen stdin from the terminal so we can read keypresses.
-    try:
-        tty_fd = open("/dev/tty", "r+b", buffering=0)
-        old_stdin = sys.stdin
-        sys.stdin = open("/dev/tty", "r")
-    except OSError:
-        print("Cannot open /dev/tty.")
-        return ""
-
-    kitten = SearchKitten(lines)
-    # Redirect stdout to the tty for rendering.
-    old_stdout = sys.stdout
-    sys.stdout = open("/dev/tty", "w")
-
-    try:
-        result_line = kitten.run()
-    finally:
-        sys.stdout.flush()
-        sys.stdout = old_stdout
-        sys.stdin = old_stdin
-        tty_fd.close()
-
-    if result_line is None:
-        return ""
-    return str(result_line)
+    loop = Loop()
+    handler = SearchHandler(lines)
+    loop.loop(handler)
+    return handler.result
 
 
+def scroll_window_to_line(w, line_index: int) -> None:
+    """Scroll window *w* so the line at *line_index* is visible and centred.
+
+    ``as_text(add_history=True)`` may return one entry per screen row or one
+    entry per logical (unwrapped) line depending on kitty's history buffer and
+    wrap state; both cases are detected by comparing the entry count with the
+    window's row count, and logical lines are expanded into visual rows.
+    """
+    screen = w.screen
+    rows = int(screen.lines)
+    if rows <= 0:
+        return
+    text_lines = w.as_text(add_history=True).splitlines()
+    if not text_lines:
+        return
+    line_index = max(0, min(int(line_index), len(text_lines) - 1))
+
+    history_rows = int(screen.historybuf.count)
+    if len(text_lines) >= history_rows + rows:
+        target_row = line_index
+        total_rows = len(text_lines)
+    else:
+        cols = max(1, int(screen.columns))
+        target_row = 0
+        total_rows = 0
+        for i, ln in enumerate(text_lines):
+            if i == line_index:
+                target_row = total_rows
+            total_rows += max(1, math.ceil(display_width(ln) / cols))
+
+    max_top = max(0, total_rows - rows)
+    top = max(0, min(target_row - (rows - 1) // 2, max_top))
+    scrolled_by = max(0, total_rows - rows - top)
+    screen.scroll_to_absolute(scrolled_by)
+
+
+@result_handler(type_of_input="screen-history")
 def handle_result(
     args: List[str],
-    result: str,
+    result: Optional[int],
     target_window_id: int,
     boss: object,
 ) -> None:
     """Called by kitty after main() exits.
 
-    If the user accepted a match we scroll the *real* window to that line.
+    If the user accepted a match we scroll the real window to that line.
     """
-    if not result:
+    if result is None:
         return
     try:
-        line_num = int(result)
-    except ValueError:
+        line_index = int(result)
+    except (TypeError, ValueError):
         return
-
-    # Ask kitty to scroll the target window.
     try:
         w = boss.window_id_map.get(target_window_id)  # type: ignore[attr-defined]
-        if w is not None:
-            w.screen.scroll_to_prompt(-1)
-            # Scroll by setting scrolled_by relative to bottom of history.
-            total = w.screen.historycells + w.screen.lines
-            from_bottom = max(0, total - line_num - 1)
-            w.screen.scroll_to(from_bottom)
+        if w is None:
+            return
+        scroll_window_to_line(w, line_index)
     except Exception:
         pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(
+        "search.py is a kitty kitten. Add to kitty.conf:\n"
+        "    map ctrl+shift+f kitten search.py"
+    )

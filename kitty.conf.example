@@ -4,22 +4,18 @@
 # adjusting the path to search.py as needed.
 
 # ---------------------------------------------------------------------------
-# Basic binding — open incremental search with Ctrl+Shift+F
+# Basic binding — open incremental search with Ctrl+Shift+F.
+# search.py must live in the kitty config directory (or use an absolute path).
 # ---------------------------------------------------------------------------
-map ctrl+shift+f launch --allow-remote-control kitty +kitten ~/.config/kitty/search.py
+map ctrl+shift+f kitten search.py
 
 # ---------------------------------------------------------------------------
 # Alternative binding — Ctrl+/ (common in editors)
 # ---------------------------------------------------------------------------
-# map ctrl+slash launch --allow-remote-control kitty +kitten ~/.config/kitty/search.py
+# map ctrl+slash kitten search.py
 
 # ---------------------------------------------------------------------------
 # Optional: increase scrollback buffer so there is more to search
-# (default is 2 000 lines; 100 000 is a comfortable maximum)
+# (default is 2 000 lines; 50 000 is a comfortable value)
 # ---------------------------------------------------------------------------
 # scrollback_lines 50000
-
-# ---------------------------------------------------------------------------
-# Optional: enable remote control (required for scroll-position manipulation)
-# ---------------------------------------------------------------------------
-# allow_remote_control yes
